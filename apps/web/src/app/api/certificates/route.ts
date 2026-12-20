@@ -5,6 +5,9 @@ import { mintCertificates } from '@/lib/stellar'
 import { mintEvmNft } from '@/lib/bridge'
 
 const MAX_PAGE_SIZE = 100
+// Hard ceiling for CSV exports so a single request cannot exhaust memory.
+const MAX_EXPORT_ROWS = 50_000
+const EXPORT_BATCH_SIZE = 1000
 
 // Allowlist for free-text search input. Supabase's `.or()` builds a raw
 // PostgREST filter string, so any interpolated value must be strictly
@@ -29,7 +32,99 @@ const QuerySchema = z.object({
   date_to: z.string().optional(),
   min_kwh: z.coerce.number().nonnegative().optional(),
   max_kwh: z.coerce.number().nonnegative().optional(),
+  meter_id: z
+    .string()
+    .trim()
+    .optional()
+    .refine((value) => value === undefined || value === '' || SAFE_SEARCH_PATTERN.test(value), {
+      message: 'meter_id may only contain letters, numbers, hyphens and underscores',
+    }),
+  format: z.enum(['json', 'csv']).default('json'),
+  export: z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((value) => value === true || value === 'true' || value === '1'),
 })
+
+const CSV_COLUMNS = ['id', 'kwh', 'issued_at', 'retired', 'retired_at', 'mint_tx_hash'] as const
+
+type CertificateCsvRow = {
+  id: string
+  kwh: number | string | null
+  issued_at: string | null
+  retired: boolean | null
+  retired_at: string | null
+  mint_tx_hash: string | null
+}
+
+/**
+ * Escape a single CSV field per RFC 4180. Values that contain a comma, quote,
+ * CR/LF, or that begin with a formula-trigger character are quoted/neutralised
+ * to prevent CSV injection when the file is opened in a spreadsheet app.
+ */
+function escapeCsvField(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  let str = String(value)
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`
+  }
+  return str
+}
+
+function toCsv(rows: CertificateCsvRow[]): string {
+  const lines = [CSV_COLUMNS.join(',')]
+  for (const row of rows) {
+    lines.push(
+      CSV_COLUMNS.map((column) => escapeCsvField(row[column])).join(',')
+    )
+  }
+  return lines.join('\r\n') + '\r\n'
+}
+
+function sanitizeFilenamePart(value: string): string {
+  return value
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 60)
+}
+
+/**
+ * Resolve the cooperative name for the export filename from the authenticated
+ * operator's cooperative membership. Falls back to "cooperative" when the
+ * request is unauthenticated or the lookup fails.
+ */
+async function resolveCooperativeName(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db: any,
+  req: NextRequest
+): Promise<string> {
+  try {
+    const authHeader = req.headers.get('authorization')
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null
+    if (!token) return 'cooperative'
+
+    const { data: userData, error: userError } = await db.auth.getUser(token)
+    if (userError || !userData?.user?.id) return 'cooperative'
+
+    const { data: membership } = await db
+      .from('cooperative_members')
+      .select('cooperatives(name)')
+      .eq('user_id', userData.user.id)
+      .limit(1)
+      .maybeSingle()
+
+    const coop = membership?.cooperatives
+    const name = Array.isArray(coop) ? coop[0]?.name : coop?.name
+    return typeof name === 'string' && name.trim() ? name : 'cooperative'
+  } catch {
+    return 'cooperative'
+  }
+}
 
 /**
  * GET /api/v1/certificates
@@ -75,9 +170,78 @@ export async function GET(req: NextRequest) {
     date_to: dateTo,
     min_kwh: minKwh,
     max_kwh: maxKwh,
+    meter_id: meterId,
+    format,
+    export: exportMode,
   } = parsedQuery.data
 
   const db = createServiceClient()
+
+  // Apply the shared filter set to a certificates query builder.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const applyFilters = (builder: any) => {
+    let query = builder
+    if (status === 'active') query = query.eq('retired', false)
+    if (status === 'retired') query = query.eq('retired', true)
+    if (dateFrom) query = query.gte('issued_at', dateFrom)
+    if (dateTo) query = query.lte('issued_at', dateTo + 'T23:59:59.999Z')
+    if (minKwh !== undefined) query = query.gte('kwh', minKwh)
+    if (maxKwh !== undefined) query = query.lte('kwh', maxKwh)
+    if (meterId) query = query.eq('readings.meter_id', meterId)
+
+    // Text search: match cert id prefix OR meter_id prefix via the joined reading.
+    // `q` has already been validated against SAFE_SEARCH_PATTERN by QuerySchema,
+    // so it cannot break out of the PostgREST filter expression. The `%` wildcard
+    // is appended outside the interpolated value.
+    if (q) {
+      query = query.or(`id.ilike.${q}%,readings.meter_id.ilike.${q}%`)
+    }
+    return query
+  }
+
+  // CSV export mode: bypass pagination and stream every matching row.
+  if (format === 'csv' || exportMode) {
+    const csvRows: CertificateCsvRow[] = []
+    let offset = 0
+
+    while (offset < MAX_EXPORT_ROWS) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const baseQuery = (db as any)
+        .from('certificates')
+        .select('id, kwh, issued_at, retired, retired_at, mint_tx_hash, readings!inner(meter_id)')
+        .order('issued_at', { ascending: false })
+        .order('id', { ascending: true })
+        .range(offset, offset + EXPORT_BATCH_SIZE - 1)
+
+      const { data: batch, error: batchError } = await applyFilters(baseQuery)
+      if (batchError) {
+        return NextResponse.json({ error: batchError.message }, { status: 500 })
+      }
+
+      const rows = (batch ?? []) as CertificateCsvRow[]
+      csvRows.push(...rows)
+      if (rows.length < EXPORT_BATCH_SIZE) break
+      offset += EXPORT_BATCH_SIZE
+    }
+
+    const cooperativeName = await resolveCooperativeName(db, req)
+    const rangePart =
+      dateFrom || dateTo
+        ? `${dateFrom ? sanitizeFilenamePart(dateFrom) : 'start'}_to_${
+            dateTo ? sanitizeFilenamePart(dateTo) : 'end'
+          }`
+        : 'all-dates'
+    const filename = `certificates-${sanitizeFilenamePart(cooperativeName) || 'cooperative'}-${rangePart}.csv`
+
+    return new NextResponse(toCsv(csvRows), {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'no-store',
+      },
+    })
+  }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let query = (db as any)
@@ -97,20 +261,7 @@ export async function GET(req: NextRequest) {
     query = query.range((page - 1) * limit, page * limit)
   }
 
-  if (status === 'active') query = query.eq('retired', false)
-  if (status === 'retired') query = query.eq('retired', true)
-  if (dateFrom) query = query.gte('issued_at', dateFrom)
-  if (dateTo) query = query.lte('issued_at', dateTo + 'T23:59:59.999Z')
-  if (minKwh !== undefined) query = query.gte('kwh', minKwh)
-  if (maxKwh !== undefined) query = query.lte('kwh', maxKwh)
-
-  // Text search: match cert id prefix OR meter_id prefix via the joined reading.
-  // `q` has already been validated against SAFE_SEARCH_PATTERN by QuerySchema,
-  // so it cannot break out of the PostgREST filter expression. The `%` wildcard
-  // is appended outside the interpolated value.
-  if (q) {
-    query = query.or(`id.ilike.${q}%,readings.meter_id.ilike.${q}%`)
-  }
+  query = applyFilters(query)
 
   const { data, error, count } = await query
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })

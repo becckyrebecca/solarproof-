@@ -230,6 +230,66 @@ export async function retireCertificate(
 }
 
 /**
+ * Minimum XLM balance the minter account must hold before a mint job is
+ * queued. Configurable via `MIN_MINTER_BALANCE_XLM` (defaults to 10 XLM).
+ */
+export function getMinMinterBalanceXlm(): number {
+  const raw = process.env.MIN_MINTER_BALANCE_XLM
+  const parsed = raw === undefined ? NaN : Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10
+}
+
+/**
+ * Fetch the minter account's native XLM balance from Stellar RPC.
+ *
+ * Sums all native balance entries on the account and converts from stroops
+ * (1 XLM = 10_000_000 stroops) to XLM. Uses the shared `rpcCall` helper so
+ * timeout, retry and circuit-breaker behaviour apply.
+ *
+ * @param correlationId - Optional trace ID for logs and error messages.
+ * @returns Native XLM balance of the minter account.
+ */
+export async function getMinterXlmBalance(correlationId = crypto.randomUUID()): Promise<number> {
+  const minter = Keypair.fromSecret(env.MINTER_SECRET_KEY!)
+  const server = getServer()
+  const account = await rpcCall(() => server.getAccount(minter.publicKey()), correlationId)
+
+  const nativeBalance = account.balances
+    .filter((b) => b.asset_type === 'native')
+    .reduce((sum, b) => sum + Number(b.balance), 0)
+
+  return nativeBalance
+}
+
+/**
+ * Pre-flight balance check for the minter account.
+ *
+ * Compares the minter's native XLM balance against `getMinMinterBalanceXlm()`.
+ * Logs a warning when the balance is below the threshold so operators are
+ * alerted before mint jobs start failing.
+ *
+ * @param correlationId - Optional trace ID for logs and error messages.
+ * @returns `{ sufficient, balance, threshold }` describing the check result.
+ */
+export async function checkMinterBalance(
+  correlationId = crypto.randomUUID()
+): Promise<{ sufficient: boolean; balance: number; threshold: number }> {
+  const threshold = getMinMinterBalanceXlm()
+  const balance = await getMinterXlmBalance(correlationId)
+  const sufficient = balance >= threshold
+
+  if (!sufficient) {
+    logger.warn('stellar.minter.balance.low', {
+      correlationId,
+      balance,
+      threshold,
+    })
+  }
+
+  return { sufficient, balance, threshold }
+}
+
+/**
  * Pre-flight check before minting: verifies the recipient account exists on
  * Stellar and has established a trustline for the energy_token contract.
  *

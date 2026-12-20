@@ -18,6 +18,8 @@ vi.mock('@/lib/supabase', () => ({ createServiceClient: vi.fn() }))
 vi.mock('@/lib/stellar', () => ({
   anchorReading: vi.fn().mockResolvedValue('anchor_tx_abc'),
   mintCertificates: vi.fn().mockResolvedValue('mint_tx_abc'),
+  getMinterXlmBalance: vi.fn().mockResolvedValue(100),
+  checkMinterBalance: vi.fn().mockResolvedValue({ sufficient: true, balanceXlm: 100, minBalanceXlm: 10 }),
 }))
 vi.mock('@/lib/cache', () => ({
   invalidateCert: vi.fn().mockResolvedValue(undefined),
@@ -52,6 +54,8 @@ vi.mock('@/lib/logger', () => ({
   },
 }))
 import { createServiceClient } from '@/lib/supabase'
+import { getMinterXlmBalance, checkMinterBalance } from '@/lib/stellar'
+import { logger } from '@/lib/logger'
 import { POST } from '@/app/api/readings/route'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -260,6 +264,40 @@ describe('POST /api/readings', () => {
     )
     expect(payload.kwh).toBe(KWH)
     expect(kwhToStroops(KWH)).toBe(125_000_000n)
+  })
+
+  // ── minter XLM balance pre-flight check (#808) ─────────────────────────────
+
+  it('returns 503 with warning and does not enqueue when minter XLM balance is below threshold', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
+    vi.mocked(getMinterXlmBalance).mockResolvedValueOnce(2.5)
+    vi.mocked(checkMinterBalance).mockResolvedValueOnce({ sufficient: false, balanceXlm: 2.5, minBalanceXlm: 10 })
+
+    const { enqueue } = await import('@/lib/queue')
+    const res = await POST(makeRequest(await makeBody(privKey)))
+
+    expect(res.status).toBe(503)
+    const json = await res.json()
+    expect(json).toHaveProperty('warning')
+    expect(typeof json.warning).toBe('string')
+    expect(json).toHaveProperty('error')
+    expect(json).toHaveProperty('code')
+    expect(enqueue).not.toHaveBeenCalled()
+    expect(vi.mocked(logger.warn)).toHaveBeenCalled()
+  })
+
+  it('returns 202 and enqueues job when minter XLM balance is sufficient', async () => {
+    const { privKey, pubKeyHex } = await makeKeypair()
+    mockDb({ id: METER_ID, pubkey_hex: pubKeyHex, cooperative_id: 'coop-1', api_key: 'mk_test_api_key' })
+    vi.mocked(getMinterXlmBalance).mockResolvedValueOnce(250)
+    vi.mocked(checkMinterBalance).mockResolvedValueOnce({ sufficient: true, balanceXlm: 250, minBalanceXlm: 10 })
+
+    const { enqueue } = await import('@/lib/queue')
+    const res = await POST(makeRequest(await makeBody(privKey)))
+
+    expect(res.status).toBe(202)
+    expect(enqueue).toHaveBeenCalledOnce()
   })
 
   // ── API key validation ─────────────────────────────────────────────────────

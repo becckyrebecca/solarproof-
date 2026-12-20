@@ -16,6 +16,24 @@ import { CertificatesEmptyState } from '@/components/empty-states/certificates-e
 
 const MAX_BULK = 100
 
+const STELLAR_NETWORK =
+  process.env.NEXT_PUBLIC_STELLAR_NETWORK?.toLowerCase() === 'mainnet' ||
+  process.env.NEXT_PUBLIC_STELLAR_NETWORK?.toLowerCase() === 'public'
+    ? 'public'
+    : 'testnet'
+
+function stellarExplorerTxUrl(hash: string): string {
+  return `https://stellar.expert/explorer/${STELLAR_NETWORK}/tx/${encodeURIComponent(hash)}`
+}
+
+function sanitizeFilenamePart(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
 interface Certificate {
   id: string
   kwh: number
@@ -52,6 +70,8 @@ const SKELETON_COLUMNS = [
   'Meter ID',
   'kWh',
   'Issued',
+  'Expires',
+  'Mint Tx',
   'Status',
   'Action',
 ]
@@ -85,7 +105,7 @@ function CertificateTableSkeleton() {
       </thead>
       <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
         {Array.from({ length: 8 }).map((_, i) => (
-          <TableRowSkeleton key={i} cols={7} />
+          <TableRowSkeleton key={i} cols={9} />
         ))}
       </tbody>
     </table>
@@ -191,6 +211,7 @@ export default function CertificatesPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [bulkRetiring, setBulkRetiring] = useState(false)
   const [showBulkConfirm, setShowBulkConfirm] = useState(false)
+  const [exporting, setExporting] = useState(false)
   // Optimistic retirement state: IDs currently awaiting tx confirmation.
   // Never sent to the server; purely client-side UI state.
   const [retiringIds, setRetiringIds] = useState<Set<string>>(new Set())
@@ -397,6 +418,47 @@ export default function CertificatesPage() {
     setSelected(allSelected ? new Set() : new Set(activeIds.slice(0, MAX_BULK)))
   }
 
+  async function handleExportCsv() {
+    if (exporting) return
+    setExporting(true)
+    try {
+      const params = new URLSearchParams(queryParams)
+      params.set('format', 'csv')
+      // Request every matching row rather than the current page.
+      params.delete('cursor')
+      params.delete('limit')
+      params.set('all', 'true')
+
+      const res = await fetch(`/api/certificates?${params.toString()}`)
+      if (!res.ok) throw new Error('Failed to export certificates')
+
+      const csv = await res.text()
+
+      const coopName = sanitizeFilenamePart(
+        process.env.NEXT_PUBLIC_COOPERATIVE_NAME ?? 'cooperative'
+      ) || 'cooperative'
+      const rangeFrom = dateFrom || 'start'
+      const rangeTo = dateTo || 'end'
+      const filename = `certificates-${coopName}-${rangeFrom}_to_${rangeTo}.csv`
+
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      URL.revokeObjectURL(url)
+
+      toast('success', 'Certificates exported')
+    } catch (err) {
+      toast('error', err instanceof Error ? err.message : 'Export failed')
+    } finally {
+      setExporting(false)
+    }
+  }
+
   async function handleBulkRetire() {
     if (!selected.size || !address) return
     setBulkRetiring(true)
@@ -563,6 +625,17 @@ export default function CertificatesPage() {
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={exporting || isLoading}
+            aria-label="Export certificates as CSV"
+            className="flex items-center gap-1 rounded-md border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
+          >
+            <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+            {exporting ? 'Exporting…' : 'Export CSV'}
+          </button>
+
           {response && (
             <span className="ms-auto text-xs text-gray-400 dark:text-gray-500">
               {response.total} result{response.total !== 1 ? 's' : ''}
@@ -624,7 +697,7 @@ export default function CertificatesPage() {
                       className="h-4 w-4 rounded border-gray-300 text-green-600 focus-visible:ring-green-500"
                     />
                   </th>
-                  {['Certificate ID', 'Meter ID', 'kWh', 'Issued', 'Expires', 'Status', 'Action'].map((h) => (
+                  {['Certificate ID', 'Meter ID', 'kWh', 'Issued', 'Expires', 'Mint Tx', 'Status', 'Action'].map((h) => (
                     <th
                       key={h}
                       scope="col"
@@ -639,7 +712,7 @@ export default function CertificatesPage() {
                 {isLoading ? (
                   <>
                     {Array.from({ length: 8 }).map((_, i) => (
-                      <TableRowSkeleton key={i} cols={8} />
+                      <TableRowSkeleton key={i} cols={9} />
                     ))}
                   </>
                 ) : data.length > 0 ? (
@@ -668,6 +741,21 @@ export default function CertificatesPage() {
                       </td>
                       <td className="px-4 py-3 text-gray-600 dark:text-gray-400">
                         {cert.expires_at ? new Date(cert.expires_at).toLocaleDateString() : '—'}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs">
+                        {cert.mint_tx_hash ? (
+                          <a
+                            href={stellarExplorerTxUrl(cert.mint_tx_hash)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`View mint transaction ${cert.mint_tx_hash.slice(0, 8)} on Stellar Explorer`}
+                            className="text-blue-600 underline hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"
+                          >
+                            {cert.mint_tx_hash.slice(0, 8)}…
+                          </a>
+                        ) : (
+                          <span className="text-gray-400 dark:text-gray-500">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         {cert.retired ? (
@@ -722,7 +810,7 @@ export default function CertificatesPage() {
                   ))
                 ) : (
                   <tr>
-                    <td colSpan={8} className="px-4 py-8 text-center text-sm text-gray-500 dark:text-gray-400">
+                    <td colSpan={9} className="px-4 py-8 text-center text-sm text-gray-500 dark:text-gray-400">
                       No certificates found.
                     </td>
                   </tr>

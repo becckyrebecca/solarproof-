@@ -18,8 +18,68 @@ interface WalletState {
 
 const initial: WalletState = { address: null, connected: false }
 
+/** URL of the Freighter browser extension install page. */
+export const FREIGHTER_INSTALL_URL = 'https://www.freighter.app/'
+
 function isFreighterAvailable(): boolean {
   return typeof window !== 'undefined' && 'freighter' in window
+}
+
+/**
+ * Maps Freighter / Stellar SDK errors to human-readable messages suitable for
+ * display in the UI. Falls back to the original message when unrecognised.
+ */
+export function getHumanReadableWalletError(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : error && typeof error === 'object' && 'message' in error
+          ? String((error as { message: unknown }).message)
+          : ''
+
+  const message = raw.trim()
+  const lower = message.toLowerCase()
+
+  if (!message) {
+    return 'Something went wrong while communicating with Freighter. Please try again.'
+  }
+
+  if (
+    lower.includes('not found') ||
+    lower.includes('not installed') ||
+    lower.includes('freighter is not') ||
+    lower.includes('undefined')
+  ) {
+    return `Freighter wallet extension not found. Please install it from ${FREIGHTER_INSTALL_URL}`
+  }
+
+  if (lower.includes('denied') || lower.includes('rejected') || lower.includes('declined') || lower.includes('cancel')) {
+    return 'The transaction was rejected in Freighter. Please approve it to continue.'
+  }
+
+  if (lower.includes('not allowed') || lower.includes('unauthor') || lower.includes('permission')) {
+    return 'Freighter has not granted access to this site. Please connect your wallet first.'
+  }
+
+  if (lower.includes('insufficient') || lower.includes('underfunded') || lower.includes('balance')) {
+    return 'Insufficient balance to cover the transfer amount and network fee.'
+  }
+
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return 'The request to Freighter timed out. Please try again.'
+  }
+
+  if (lower.includes('network') || lower.includes('fetch') || lower.includes('horizon')) {
+    return 'Unable to reach the Stellar network. Please check your connection and try again.'
+  }
+
+  if (lower.includes('invalid') || lower.includes('malformed') || lower.includes('xdr')) {
+    return 'The transaction could not be built correctly. Please verify the recipient address and amount.'
+  }
+
+  return message
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -189,5 +249,31 @@ export function useWallet() {
     expireSession()
   }, [expireSession])
 
-  return { ...state, loading, connect, disconnect }
+  // ── signTransaction ────────────────────────────────────────────────────────
+  /**
+   * Ask Freighter to sign a Stellar transaction XDR in-browser.
+   * Returns the signed XDR string. Throws a human-readable Error on failure.
+   */
+  const signTransaction = useCallback(async (xdr: string, network?: string): Promise<string> => {
+    if (!isFreighterAvailable()) {
+      throw new Error(`Freighter wallet extension not found. Please install it from ${FREIGHTER_INSTALL_URL}`)
+    }
+    try {
+      const freighter = getFreighter()
+      const result = await freighter.signTransaction(xdr, network ? { network } : undefined)
+      // Freighter returns either a string or an object with `signedTxXdr`.
+      const signedXdr: string =
+        typeof result === 'string' ? result : (result?.signedTxXdr ?? result?.signedXDR ?? '')
+      if (!signedXdr) {
+        throw new Error('Freighter did not return a signed transaction.')
+      }
+      return signedXdr
+    } catch (error) {
+      throw new Error(getHumanReadableWalletError(error))
+    }
+  }, [])
+
+  const isFreighterInstalled = isFreighterAvailable()
+
+  return { ...state, loading, isFreighterInstalled, connect, disconnect, signTransaction }
 }

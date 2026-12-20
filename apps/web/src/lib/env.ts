@@ -103,6 +103,40 @@ export function validateCorsOrigins(raw: string | undefined): string[] {
   return entries
 }
 
+/**
+ * Default minimum XLM balance the minter account must hold before a mint job
+ * is queued. Used by the pre-flight balance check (see #808).
+ */
+export const DEFAULT_MIN_MINTER_BALANCE_XLM = 10
+
+/**
+ * Parses and validates the MIN_MINTER_BALANCE_XLM environment variable.
+ *
+ * Returns the configured threshold, or the default (10) when unset/blank.
+ * Throws if the value is present but not a positive finite number so a
+ * misconfiguration is surfaced at startup rather than silently disabling
+ * the pre-flight balance check.
+ *
+ * Resolves #808
+ */
+export function getMinMinterBalanceXlm(): number {
+  const raw = process.env.MIN_MINTER_BALANCE_XLM
+
+  if (raw === undefined || raw.trim() === '') {
+    return DEFAULT_MIN_MINTER_BALANCE_XLM
+  }
+
+  const parsed = Number(raw)
+
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(
+      `MIN_MINTER_BALANCE_XLM must be a positive number (got "${raw}"). Set it to the minimum XLM balance required on the minter account before queueing mint jobs.`,
+    )
+  }
+
+  return parsed
+}
+
 export function validateEnv(): void {
   const missing: string[] = []
 
@@ -123,6 +157,9 @@ export function validateEnv(): void {
   }
 
   validateCorsOrigins(process.env.CORS_ALLOWED_ORIGINS)
+
+  // Optional, but validate when present so misconfiguration fails loudly.
+  getMinMinterBalanceXlm()
 }
 
 /**

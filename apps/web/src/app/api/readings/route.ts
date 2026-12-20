@@ -13,6 +13,17 @@ import { enqueue } from '@/lib/queue'
 import { AppError, ErrorCategory, errorBody } from '@/lib/errors'
 import { auditLog } from '@/lib/audit'
 import { isOperatorSuspended } from '@/lib/operator-suspension'
+import { checkMinterBalance } from '@/lib/stellar'
+import * as Sentry from '@sentry/nextjs'
+
+const DEFAULT_MIN_MINTER_BALANCE_XLM = 10
+
+function getMinMinterBalanceXlm(): number {
+  const raw = process.env.MIN_MINTER_BALANCE_XLM
+  if (raw === undefined || raw.trim() === '') return DEFAULT_MIN_MINTER_BALANCE_XLM
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_MIN_MINTER_BALANCE_XLM
+}
 
 const NONCE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 
@@ -396,6 +407,42 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       { error: 'No cooperative admin address', code: ErrorCategory.INTERNAL },
       { status: 500 }
+    )
+  }
+
+  // Pre-flight check: ensure the Stellar minter account has enough XLM to pay fees.
+  const minBalanceXlm = getMinMinterBalanceXlm()
+  const minterBalance = await checkMinterBalance().catch((err) => {
+    log.warn('readings.post.minter_balance_check_failed', {
+      reading_id: reading.id,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return null
+  })
+
+  if (minterBalance !== null && minterBalance < minBalanceXlm) {
+    log.warn('readings.post.minter_balance_low', {
+      reading_id: reading.id,
+      balance: minterBalance,
+      threshold: minBalanceXlm,
+    })
+    Sentry.captureMessage('Stellar minter account XLM balance below threshold', {
+      level: 'warning',
+      extra: {
+        reading_id: reading.id,
+        balance: minterBalance,
+        threshold: minBalanceXlm,
+      },
+    })
+    return NextResponse.json(
+      {
+        error: 'Minter account has insufficient XLM balance; mint job was not queued',
+        code: ErrorCategory.INTERNAL,
+        warning: `Minter account XLM balance (${minterBalance}) is below the minimum required (${minBalanceXlm} XLM)`,
+        balance: minterBalance,
+        threshold: minBalanceXlm,
+      },
+      { status: 503 }
     )
   }
 
